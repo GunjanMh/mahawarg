@@ -2,10 +2,13 @@
 """
 Safely add a new daily entry to the 2026+ diary and publish it to GitHub Pages.
 
+Creates a dedicated page for the full write-up (docs/YYYY-MM-DD.html) and adds
+a clickable date with a brief 1-2 line preview to the top of docs/2026plus.html.
+
 Default mode reads directly from your Mac clipboard (no length limit):
     1. Copy your finished entry (Cmd + C) from Pages, Notes, Word, etc.
     2. Run: ~/Documents/GitHub/mahawarg/add_entry.py
-    3. Review the preview and press y to publish.
+    3. Accept or customize the 1-2 line preview, review, and press y to publish.
 
 Other modes:
     ./add_entry.py path/to/entry.txt     # Read from a plain text / Markdown file
@@ -23,7 +26,8 @@ import tempfile
 from pathlib import Path
 
 REPO_DIR = Path(__file__).resolve().parent
-DIARY_FILE = REPO_DIR / "docs" / "2026plus.html"
+DOCS_DIR = REPO_DIR / "docs"
+DIARY_INDEX = DOCS_DIR / "2026plus.html"
 MARKER = "<!-- ENTRIES_START -->"
 
 
@@ -48,13 +52,23 @@ def get_pages_base_url() -> str:
     return f"https://{owner}.github.io/{repo}"
 
 
-def make_unique_anchor(content: str, date_str: str) -> str:
-    anchor = date_str
+def make_unique_slug(date_str: str) -> str:
+    slug = date_str
     counter = 2
-    while f'id="{anchor}"' in content:
-        anchor = f"{date_str}-{counter}"
+    while (DOCS_DIR / f"{slug}.html").exists():
+        slug = f"{date_str}-{counter}"
         counter += 1
-    return anchor
+    return slug
+
+
+def make_auto_preview(raw_text: str, max_chars: int = 200) -> str:
+    normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    first_block = re.split(r"\n\s*\n", normalized)[0]
+    first_block = " ".join(first_block.split())
+    if len(first_block) <= max_chars:
+        return first_block
+    cut = first_block[:max_chars].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return f"{cut}..."
 
 
 def format_paragraphs(raw_text: str) -> str:
@@ -63,20 +77,61 @@ def format_paragraphs(raw_text: str) -> str:
     formatted = []
     for block in blocks:
         lines = [html.escape(line.strip()) for line in block.splitlines() if line.strip()]
-        joined = "<br>\n        ".join(lines)
-        formatted.append(f"      <p>\n        {joined}\n      </p>")
+        joined = "<br>\n      ".join(lines)
+        formatted.append(f"    <p>\n      {joined}\n    </p>")
     return "\n".join(formatted)
 
 
-def build_article(anchor: str, display_date: str, raw_text: str) -> str:
+def build_entry_page(display_date: str, preview_text: str, raw_text: str) -> str:
+    safe_date = html.escape(display_date)
+    safe_preview = html.escape(preview_text, quote=True)
     paragraphs = format_paragraphs(raw_text)
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{safe_date} | 2026+</title>
+  <meta property="og:title" content="{safe_date} | 2026+">
+  <meta property="og:description" content="{safe_preview}">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <header>
+    <h1><a href="index.html" style="color: inherit; text-decoration: none;">Mahawar G</a></h1>
+    <nav class="site-nav">
+      <a href="index.html">Posts</a>
+      <a href="2026plus.html" class="active">2026+</a>
+    </nav>
+  </header>
+
+  <main>
+    <h1>{safe_date}</h1>
+
+{paragraphs}
+
+    <p class="back-link"><a href="2026plus.html">&larr; Back to 2026+</a></p>
+  </main>
+
+  <footer>
+    <div id="license-container"></div>
+  </footer>
+  <script src="license.js"></script>
+</body>
+</html>
+"""
+
+
+def build_index_card(slug: str, display_date: str, preview_text: str) -> str:
+    safe_date = html.escape(display_date)
+    safe_preview = html.escape(preview_text)
     return (
-        f'    <article class="diary-entry" id="{anchor}">\n'
-        f'      <div class="entry-date">\n'
-        f'        <a href="#{anchor}">{display_date}</a>\n'
-        f'      </div>\n'
-        f'{paragraphs}\n'
-        f'    </article>'
+        f'    <div class="post diary-entry">\n'
+        f'      <h3 class="post-title"><a href="{slug}.html">{safe_date}</a></h3>\n'
+        f'      <p>\n'
+        f'        {safe_preview}\n'
+        f'      </p>\n'
+        f'    </div>'
     )
 
 
@@ -135,18 +190,17 @@ def main() -> int:
     else:
         entry_date = datetime.date.today()
 
-    if not DIARY_FILE.exists():
-        print(f"Error: Could not find {DIARY_FILE}")
+    if not DIARY_INDEX.exists():
+        print(f"Error: Could not find {DIARY_INDEX}")
         return 1
 
-    content = DIARY_FILE.read_text(encoding="utf-8")
+    content = DIARY_INDEX.read_text(encoding="utf-8")
     if MARKER not in content:
-        print(f"Error: Could not find {MARKER} in {DIARY_FILE.name}.")
+        print(f"Error: Could not find {MARKER} in {DIARY_INDEX.name}.")
         return 1
 
     date_iso = entry_date.isoformat()
     display_date = entry_date.strftime("%B %-d, %Y")
-    anchor = make_unique_anchor(content, date_iso)
 
     if args.file:
         src_path = Path(args.file).expanduser()
@@ -168,14 +222,24 @@ def main() -> int:
 
     word_count = len(raw_text.split())
     para_count = len([b for b in re.split(r"\n\s*\n", raw_text.replace("\r\n", "\n")) if b.strip()])
+    auto_preview = make_auto_preview(raw_text)
 
     print(f"\n=== New 2026+ Entry ({display_date}) ===")
-    print(f"Source:     {source_label}")
-    print(f"Anchor:     #{anchor}")
-    print(f"Length:     {word_count} words, {para_count} paragraph(s)")
-    print("--- Preview ---")
+    print(f"Source:  {source_label}")
+    print(f"Length:  {word_count} words, {para_count} paragraph(s)")
+    print(f"\nIndex preview line:\n  {auto_preview}")
+
+    try:
+        custom_preview = input("\nPress Enter to keep this preview, or type your own 1-2 line preview: ").strip()
+    except (KeyboardInterrupt, EOFError):
+        print("\nCancelled. No files were changed.")
+        return 0
+
+    preview_text = custom_preview or auto_preview
+
+    print("\n--- Full Entry Preview ---")
     print(raw_text)
-    print("---------------")
+    print("--------------------------")
 
     try:
         choice = input("\nSave and publish to GitHub now? [y/N]: ").strip().lower()
@@ -195,20 +259,31 @@ def main() -> int:
         print("No files were changed. Resolve git sync and try again.")
         return 1
 
-    # Re-read in case pull updated the file
-    content = DIARY_FILE.read_text(encoding="utf-8")
-    anchor = make_unique_anchor(content, date_iso)
-    article_html = build_article(anchor, display_date, raw_text)
-    updated_content = content.replace(MARKER, f"{MARKER}\n{article_html}\n", 1)
+    # Re-read index and generate unique page filename
+    content = DIARY_INDEX.read_text(encoding="utf-8")
+    slug = make_unique_slug(date_iso)
+    entry_file = DOCS_DIR / f"{slug}.html"
 
-    # Atomic write via temporary file
-    tmp_file = DIARY_FILE.with_suffix(".html.tmp")
-    tmp_file.write_text(updated_content, encoding="utf-8")
-    tmp_file.replace(DIARY_FILE)
+    # Write dedicated full-entry page atomically
+    entry_html = build_entry_page(display_date, preview_text, raw_text)
+    tmp_entry = entry_file.with_suffix(".html.tmp")
+    tmp_entry.write_text(entry_html, encoding="utf-8")
+    tmp_entry.replace(entry_file)
 
-    # Stage ONLY docs/2026plus.html so nothing else is accidentally committed
-    run_git(["add", str(DIARY_FILE.relative_to(REPO_DIR))])
-    commit_msg = f"Add 2026+ entry for {anchor}"
+    # Update docs/2026plus.html index atomically
+    index_card = build_index_card(slug, display_date, preview_text)
+    updated_index = content.replace(MARKER, f"{MARKER}\n{index_card}\n", 1)
+    tmp_index = DIARY_INDEX.with_suffix(".html.tmp")
+    tmp_index.write_text(updated_index, encoding="utf-8")
+    tmp_index.replace(DIARY_INDEX)
+
+    # Stage ONLY the new entry page and docs/2026plus.html
+    run_git([
+        "add",
+        str(entry_file.relative_to(REPO_DIR)),
+        str(DIARY_INDEX.relative_to(REPO_DIR)),
+    ])
+    commit_msg = f"Add 2026+ entry for {slug}"
     commit_res = run_git(["commit", "-m", commit_msg], check=False)
     if commit_res.returncode != 0:
         print("Commit failed:")
@@ -223,7 +298,7 @@ def main() -> int:
         return 1
 
     base_url = get_pages_base_url()
-    entry_url = f"{base_url}/2026plus.html#{anchor}" if base_url else f"2026plus.html#{anchor}"
+    entry_url = f"{base_url}/{slug}.html" if base_url else f"{slug}.html"
     copied = copy_to_clipboard(entry_url)
 
     print("\nPublished to GitHub!")

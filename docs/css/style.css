@@ -92,3 +92,6 @@ footer {
 .entry-date a:hover {
     color: rgb(94, 94, 176);
 }
+.back-link {
+    margin-top: 28px;
+}
