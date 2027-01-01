@@ -2,9 +2,15 @@
 """
 Safely add a new daily entry to the 2026+ diary and publish it to GitHub Pages.
 
-Usage:
-    ./add_entry.py
-    ./add_entry.py --date 2027-01-01
+Default mode reads directly from your Mac clipboard (no length limit):
+    1. Copy your finished entry (Cmd + C) from Pages, Notes, Word, etc.
+    2. Run: ~/Documents/GitHub/mahawarg/add_entry.py
+    3. Review the preview and press y to publish.
+
+Other modes:
+    ./add_entry.py path/to/entry.txt     # Read from a plain text / Markdown file
+    ./add_entry.py --edit                # Write/paste in TextEdit, save & close
+    ./add_entry.py --date 2027-01-01     # Backdate an entry
 """
 
 import argparse
@@ -13,6 +19,7 @@ import html
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 REPO_DIR = Path(__file__).resolve().parent
@@ -51,7 +58,8 @@ def make_unique_anchor(content: str, date_str: str) -> str:
 
 
 def format_paragraphs(raw_text: str) -> str:
-    blocks = [b.strip() for b in re.split(r"\n\s*\n", raw_text.strip()) if b.strip()]
+    normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    blocks = [b.strip() for b in re.split(r"\n\s*\n", normalized) if b.strip()]
     formatted = []
     for block in blocks:
         lines = [html.escape(line.strip()) for line in block.splitlines() if line.strip()]
@@ -72,6 +80,11 @@ def build_article(anchor: str, display_date: str, raw_text: str) -> str:
     )
 
 
+def read_clipboard() -> str:
+    res = subprocess.run(["pbpaste"], text=True, capture_output=True, check=False)
+    return res.stdout if res.returncode == 0 else ""
+
+
 def copy_to_clipboard(text: str) -> bool:
     try:
         subprocess.run(["pbcopy"], input=text, text=True, check=True)
@@ -80,8 +93,33 @@ def copy_to_clipboard(text: str) -> bool:
         return False
 
 
+def read_via_textedit() -> str:
+    with tempfile.NamedTemporaryFile(
+        mode="w+", suffix=".txt", prefix="2026plus_entry_", delete=False, encoding="utf-8"
+    ) as tmp:
+        tmp_path = Path(tmp.name)
+    try:
+        print("Opening TextEdit... Paste or write your entry, then save (Cmd+S) and quit TextEdit (Cmd+Q).")
+        subprocess.run(["open", "-W", "-a", "TextEdit", str(tmp_path)], check=False)
+        return tmp_path.read_text(encoding="utf-8")
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Add a new daily entry to 2026+.")
+    parser = argparse.ArgumentParser(
+        description="Add a new daily entry to 2026+ (reads from your Mac clipboard by default)."
+    )
+    parser.add_argument(
+        "file",
+        nargs="?",
+        help="Optional path to a plain text or Markdown file containing your entry.",
+    )
+    parser.add_argument(
+        "--edit",
+        action="store_true",
+        help="Open TextEdit to write or paste your entry (no length limit).",
+    )
     parser.add_argument(
         "--date",
         help="Optional date in YYYY-MM-DD format (defaults to today).",
@@ -106,46 +144,44 @@ def main() -> int:
         print(f"Error: Could not find {MARKER} in {DIARY_FILE.name}.")
         return 1
 
-    # Warn if there are unrelated uncommitted changes
-    status = run_git(["status", "--porcelain"], check=False).stdout.strip()
-    if status:
-        print("Note: You currently have uncommitted changes in this repo:")
-        print(status)
-        print()
-
     date_iso = entry_date.isoformat()
     display_date = entry_date.strftime("%B %-d, %Y")
     anchor = make_unique_anchor(content, date_iso)
 
-    print(f"=== New 2026+ Entry ({display_date}) ===")
-    print("Type or paste your entry below.")
-    print("Leave a blank line between paragraphs.")
-    print("When finished, press Enter, then press Control+D:\n")
-
-    try:
-        raw_text = sys.stdin.read().strip()
-    except KeyboardInterrupt:
-        print("\nCancelled. No files were changed.")
-        return 0
+    if args.file:
+        src_path = Path(args.file).expanduser()
+        if not src_path.is_file():
+            print(f"Error: File not found: {src_path}")
+            return 1
+        raw_text = src_path.read_text(encoding="utf-8").strip()
+        source_label = f"file ({src_path.name})"
+    elif args.edit:
+        raw_text = read_via_textedit().strip()
+        source_label = "TextEdit"
+    else:
+        raw_text = read_clipboard().strip()
+        source_label = "Mac clipboard"
 
     if not raw_text:
-        print("\nEmpty entry. Cancelled—no files were changed.")
+        print(f"No text found in {source_label}. Copy your entry with Cmd+C first, then run this command again.")
         return 0
 
-    print("\n--- Preview ---")
-    print(f"Date:   {display_date}")
-    print(f"Anchor: #{anchor}")
+    word_count = len(raw_text.split())
+    para_count = len([b for b in re.split(r"\n\s*\n", raw_text.replace("\r\n", "\n")) if b.strip()])
+
+    print(f"\n=== New 2026+ Entry ({display_date}) ===")
+    print(f"Source:     {source_label}")
+    print(f"Anchor:     #{anchor}")
+    print(f"Length:     {word_count} words, {para_count} paragraph(s)")
+    print("--- Preview ---")
     print(raw_text)
     print("---------------")
 
-    # Re-open /dev/tty for confirmation since stdin hit EOF on Ctrl+D
     try:
-        with open("/dev/tty", "r", encoding="utf-8") as tty:
-            sys.stdout.write("\nSave and publish to GitHub now? [y/N]: ")
-            sys.stdout.flush()
-            choice = tty.readline().strip().lower()
-    except OSError:
-        choice = "n"
+        choice = input("\nSave and publish to GitHub now? [y/N]: ").strip().lower()
+    except (KeyboardInterrupt, EOFError):
+        print("\nCancelled. No files were changed.")
+        return 0
 
     if choice not in ("y", "yes"):
         print("Cancelled. No files were changed.")
@@ -193,7 +229,7 @@ def main() -> int:
     print("\nPublished to GitHub!")
     print(f"Shareable link: {entry_url}")
     if copied:
-        print("(Link copied to your clipboard—ready to paste on X or Instagram.)")
+        print("(Link copied to your clipboard, ready to paste on X or Instagram.)")
     return 0
 
 
